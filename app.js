@@ -2,6 +2,7 @@
 // never send to the server. Ticks stay on this device until the list published by Aside has them too.
 const app = document.getElementById('app');
 const copy = document.getElementById('copy');
+const sheet = document.getElementById('sheet');
 const store = {
   get: (k, fallback) => { try { return JSON.parse(localStorage.getItem(k)) ?? fallback; } catch { return fallback; } },
   set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } },
@@ -24,9 +25,9 @@ async function decrypt(box, key) {
   return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes(box.iv) }, k, bytes(box.data))));
 }
 
-function note(text) {
+function note(text, shown = []) {
   const out = el('div', { className: 'note' });
-  for (const raw of text.split('\n').filter(Boolean)) {
+  for (const raw of text.split('\n').filter((l) => l && !shown.some((d) => d.url === l.trim()))) {
     const p = el('p');
     if (/^□/.test(raw)) p.className = 'item';
     let end = 0;
@@ -41,12 +42,130 @@ function note(text) {
   return out;
 }
 
+const done = (t) => t.done || ticks.has(t.id);
+const before = (t) => t.after.map((id) => project.tasks.find((x) => x.id === id)).filter(Boolean);
+const waitsFor = (t) => before(t).filter((x) => !done(x));
+const mine = (t) => !t.title.startsWith('Aside：');
+function toggle(t) {
+  ticks.has(t.id) ? ticks.delete(t.id) : ticks.add(t.id);
+  opened.delete(t.id);
+  store.set('ticks', [...ticks]);
+  render();
+}
+
+// ---- Long press: everything known about one task ----
+
+// The Markdown Aside's project documents use. Builds nodes, never HTML from text.
+function inline(text, doc) {
+  const out = [];
+  let end = 0;
+  for (const m of text.matchAll(/!\[([^\]]*)\]\(([^)]+)\)|\[([^\]]+)\]\(([^)]+)\)|\*\*(.+?)\*\*|`([^`]+)`/g)) {
+    out.push(text.slice(end, m.index));
+    end = m.index + m[0].length;
+    if (m[2]) { if (doc.images[m[2]]) out.push(el('img', { src: doc.images[m[2]], alt: m[1] })); }
+    else if (m[4]) {
+      const url = new URL(m[4], doc.url);
+      out.push(url.protocol === 'https:' ? el('a', { href: url.href, target: '_blank', rel: 'noreferrer', textContent: m[3] }) : m[3]);
+    } else if (m[5]) out.push(el('b', {}, ...inline(m[5], doc)));
+    else out.push(el('code', { textContent: m[6] }));
+  }
+  out.push(text.slice(end));
+  return out;
+}
+function markdown(doc) {
+  const out = el('div', { className: 'doc' });
+  const lines = doc.text.split(/\r?\n/);
+  const cells = (l) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim() || /^#\s/.test(line)) continue;
+    const head = /^#{2,}\s+(.*)/.exec(line);
+    if (head) { out.append(el('h4', {}, ...inline(head[1], doc))); continue; }
+    if (/^\|/.test(line)) {
+      const table = el('table');
+      const first = i;
+      for (; /^\|/.test(lines[i] ?? ''); i++)
+        if (i !== first + 1) table.append(el('tr', {}, ...cells(lines[i]).map((c) => el(i === first ? 'th' : 'td', {}, ...inline(c, doc)))));
+      i--;
+      out.append(el('div', { className: 'wide' }, table));
+      continue;
+    }
+    const item = /^\s*(?:[-*]|(\d+)\.)\s+(?:\[[ x]\]\s+)?(.*)/.exec(line);
+    if (item) { out.append(el('p', { className: 'item' }, item[1] ? `${item[1]}. ` : '・', ...inline(item[2], doc))); continue; }
+    const text = line.replace(/^>\s?/, '');
+    if (text && !/^\[!\w+\]$/.test(text)) out.append(el('p', {}, ...inline(text, doc)));
+  }
+  return out;
+}
+
+function details(t) {
+  const after = project.tasks.filter((x) => x.after.includes(t.id));
+  const free = !waitsFor(t).length;
+  const state = done(t) ? '做完了' : free ? (mine(t) ? '現在能做' : '等 Aside 做') : '還不能做';
+  const links = (title, items) => items.length
+    ? [el('h3', { textContent: title }), el('ul', {}, ...items.map((x) => el('li', {}, el('button', { type: 'button', className: 'link', onclick: () => details(x) },
+        el('span', { textContent: x.title }), done(x) ? el('small', { textContent: '做完了' }) : null))))]
+    : [];
+  const docs = Object.values(project.docs ?? {}).filter((d) => (t.note ?? '').includes(d.url));
+  const body = el('div', { className: 'body' },
+    t.note ? note(t.note, docs) : null,
+    ...links('要先做', before(t)),
+    ...links('做完之後', after),
+    ...docs.flatMap((d) => [el('h3', { textContent: d.title }), markdown(d)]));
+  sheet.replaceChildren(...[
+    el('div', { className: 'top' },
+      el('div', {}, el('h2', { textContent: t.title }), el('small', { textContent: [t.stage, state].filter(Boolean).join('・') })),
+      el('button', { type: 'button', className: 'close', attrs: { 'aria-label': '關閉' }, onclick: () => sheet.close() })),
+    body,
+    !t.done && mine(t) && (free || done(t))
+      ? el('button', { type: 'button', className: 'finish', textContent: done(t) ? '取消做完' : '做完了', onclick: () => { toggle(t); sheet.close(); } })
+      : null].filter(Boolean));
+  if (!sheet.open) { fromSheet = false; sheet.showModal(); }
+  body.scrollTop = 0;
+}
+// The finger that opened the sheet is still down; only a press that starts outside closes it.
+let fromSheet = false;
+const outside = (e) => { const r = sheet.getBoundingClientRect(); return e.clientY < r.top || e.clientX < r.left || e.clientX > r.right; };
+sheet.addEventListener('pointerdown', (e) => {
+  fromSheet = outside(e);
+  if (outside(e) || !e.target.closest('.top') || e.target.closest('button')) return;
+  const y = e.clientY;
+  sheet.setPointerCapture(e.pointerId);
+  const move = (m) => { sheet.style.transform = `translateY(${Math.max(0, m.clientY - y)}px)`; };
+  const up = (m) => {
+    sheet.removeEventListener('pointermove', move);
+    sheet.style.transform = '';
+    if (m.type === 'pointerup' && m.clientY - y > 80) sheet.close();
+  };
+  sheet.addEventListener('pointermove', move);
+  sheet.addEventListener('pointerup', up, { once: true });
+  sheet.addEventListener('pointercancel', up, { once: true });
+});
+sheet.addEventListener('click', (e) => { if (fromSheet && outside(e)) sheet.close(); });
+
+let held = false;
+function holdable(row, t) {
+  let timer, x, y;
+  const stop = () => clearTimeout(timer);
+  const show = () => { stop(); if (sheet.open) return; held = true; navigator.vibrate?.(10); details(t); };
+  row.addEventListener('pointerdown', (e) => {
+    if (e.button) return;
+    held = false;
+    [x, y] = [e.clientX, e.clientY];
+    stop();
+    timer = setTimeout(show, 450);
+  });
+  row.addEventListener('pointermove', (e) => { if (Math.hypot(e.clientX - x, e.clientY - y) > 10) stop(); });
+  for (const type of ['pointerup', 'pointercancel', 'pointerleave']) row.addEventListener(type, stop);
+  row.addEventListener('contextmenu', (e) => { e.preventDefault(); show(); });
+  return row;
+}
+// Letting go after a long press must not also tick or unfold the task.
+app.addEventListener('click', (e) => { if (held) { held = false; e.preventDefault(); e.stopPropagation(); } }, true);
+
 function render() {
   if (!project) return;
   const { tasks } = project;
-  const byId = new Map(tasks.map((t) => [t.id, t]));
-  const done = (t) => t.done || ticks.has(t.id);
-  const waitsFor = (t) => t.after.map((id) => byId.get(id)).filter((x) => x && !done(x));
   const row = (t, kind) => {
     const text = t.note ?? '';
     const waiting = kind === 'wait' ? waitsFor(t).map((x) => x.title) : [];
@@ -58,12 +177,11 @@ function render() {
     }
     const tick = kind === 'ready' || (kind === 'done' && !t.done)
       ? el('button', { type: 'button', className: 'tick', attrs: { role: 'checkbox', 'aria-checked': kind === 'done', 'aria-label': t.title },
-          onclick: () => { ticks.has(t.id) ? ticks.delete(t.id) : ticks.add(t.id); opened.delete(t.id); store.set('ticks', [...ticks]); render(); } }, el('i'))
+          onclick: () => toggle(t) }, el('i'))
       : null;
-    return el('li', { className: kind }, el('div', { className: 'row' }, tick, title), text && opened.has(t.id) ? note(text) : null);
+    return el('li', { className: kind }, holdable(el('div', { className: 'row' }, tick, title), t), text && opened.has(t.id) ? note(text) : null);
   };
   const list = (items, kind) => el('ul', {}, ...items.map((t) => row(t, kind)));
-  const mine = (t) => !t.title.startsWith('Aside：');
   const open = tasks.filter((t) => !done(t));
   const free = open.filter((t) => !waitsFor(t).length);
   const ready = free.filter(mine);
@@ -95,6 +213,7 @@ function render() {
 
 function askKey(message) {
   project = null;
+  if (sheet.open) sheet.close();
   copy.hidden = true;
   const input = el('input', { type: 'text', placeholder: '貼上你的連結', autocapitalize: 'off', autocomplete: 'off', spellcheck: false, attrs: { 'aria-label': '貼上你的連結' } });
   input.oninput = () => { const k = keyIn(input.value); if (k) { store.set('key', k); load(); } };
