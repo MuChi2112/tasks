@@ -24,10 +24,13 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .open small { display: block; color: var(--dim); font-size: 14px; }
 .wait .open strong, .done .open strong { color: var(--dim); }
 strong { font-weight: 500; }
-.note { padding: 0 16px 16px 54px; color: #d9d3e3; font-size: 16px; overflow-wrap: anywhere; }
-.row:has(> .open:first-child) + .note { padding-left: 16px; }
+.more { padding: 0 16px 0 54px; }
+.row:has(> .open:first-child) + .more { padding-left: 16px; }
+.pic { display: block; width: 100%; border-radius: 10px; margin: 0 0 12px; }
+.note { padding: 0 0 16px; color: #d9d3e3; font-size: 16px; overflow-wrap: anywhere; }
 .note p { margin: 0 0 6px; }
 .note p.item { padding-left: 1em; text-indent: -1em; }
+.note p.head { color: var(--text); font-weight: 600; margin-top: 16px; }
 .note a { color: #c3a5ff; }
 summary { list-style: none; font-size: 15px; font-weight: 600; color: var(--dim); margin: 28px 4px 8px; }
 summary::-webkit-details-marker { display: none; }

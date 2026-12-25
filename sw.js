@@ -18,7 +18,7 @@ self.addEventListener('fetch', (e) => {
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
     try {
-      const res = await fetch(url.href, { cache: 'no-cache', signal: AbortSignal.timeout(5000) });
+      const res = await fetch(url.href, { cache: 'no-cache', signal: AbortSignal.timeout(12000) });
       if (res.ok) await cache.put(url.pathname, res.clone());
       return res;
     } catch (error) {

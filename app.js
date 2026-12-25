@@ -29,7 +29,8 @@ function note(text, shown = []) {
   const out = el('div', { className: 'note' });
   for (const raw of text.split('\n').filter((l) => l && !shown.some((d) => d.url === l.trim()))) {
     const p = el('p');
-    if (/^□/.test(raw)) p.className = 'item';
+    if (/^(□|\d+\.\s)/.test(raw)) p.className = 'item';
+    else if (/^[^，。：]{2,14}：$/.test(raw)) p.className = 'head';
     let end = 0;
     const line = raw.replace(/^□\s*/, '・');
     for (const m of line.matchAll(/https?:\/\/[^\s，。；：）」]+/g)) {
@@ -41,6 +42,8 @@ function note(text, shown = []) {
   }
   return out;
 }
+
+const pics = (t) => (t.pics ?? []).filter((n) => project.pics?.[n]).map((n) => el('img', { className: 'pic', src: project.pics[n], alt: '' }));
 
 const done = (t) => t.done || ticks.has(t.id);
 const before = (t) => t.after.map((id) => project.tasks.find((x) => x.id === id)).filter(Boolean);
@@ -108,6 +111,7 @@ function details(t) {
     : [];
   const docs = Object.values(project.docs ?? {}).filter((d) => (t.note ?? '').includes(d.url));
   const body = el('div', { className: 'body' },
+    ...pics(t),
     t.note ? note(t.note, docs) : null,
     ...links('要先做', before(t)),
     ...links('做完之後', after),
@@ -179,7 +183,7 @@ function render() {
       ? el('button', { type: 'button', className: 'tick', attrs: { role: 'checkbox', 'aria-checked': kind === 'done', 'aria-label': t.title },
           onclick: () => toggle(t) }, el('i'))
       : null;
-    return el('li', { className: kind }, holdable(el('div', { className: 'row' }, tick, title), t), text && opened.has(t.id) ? note(text) : null);
+    return el('li', { className: kind }, holdable(el('div', { className: 'row' }, tick, title), t), ...(text && opened.has(t.id) ? [el('div', { className: 'more' }, ...pics(t), note(text))] : []));
   };
   const list = (items, kind) => el('ul', {}, ...items.map((t) => row(t, kind)));
   const open = tasks.filter((t) => !done(t));
