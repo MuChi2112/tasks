@@ -25,12 +25,96 @@ async function decrypt(box, key) {
   return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes(box.iv) }, k, bytes(box.data))));
 }
 
-function note(text, shown = []) {
+// ---- What the user fills in: numbers, choices, text and checklists (forms.json in the skill) ----
+
+const answers = store.get('answers', {}); // { taskId: { label: value } }, newer than the published ones
+const checks = store.get('checks', {}); // { taskId: [label] }
+const painters = new Set();
+const answer = (t, label) => answers[t.id]?.[label] ?? t.answers?.[label] ?? '';
+const fieldsOf = (t) => (t.form ?? []).flatMap((s) => s.fields ?? []);
+const checksOf = (t) => (t.form ?? []).flatMap((s) => s.checks ?? []);
+const checked = (t, label) => done(t) && !checks[t.id] ? true : !!checks[t.id]?.includes(label);
+const missing = (t) => fieldsOf(t).filter((f) => !f.opt && !answer(t, f.label)).length + checksOf(t).filter((c) => !checked(t, c)).length;
+const number = (v) => /^\d*[.,]?\d+[.,]?$/.test(v.trim()) ? parseFloat(v.replace(',', '.')) : NaN;
+
+// What the value means: { say, kind: 'ok' | 'warn' | 'stop' }. A stop keeps the task from being finished.
+function verdict(t, f) {
+  const v = answer(t, f.label);
+  if (!v) return null;
+  if (f.type === 'choice') {
+    if (f.distinct && fieldsOf(t).some((x) => x !== f && x.distinct && answer(t, x.label) === v)) return { say: '重複了，再看一次', kind: 'stop' };
+    const o = f.options.find((x) => x.v === v);
+    return o?.say ? { say: o.say, kind: o.kind ?? 'ok' } : null;
+  }
+  if (f.type !== 'number') return null;
+  const n = number(v);
+  if (Number.isNaN(n)) return { say: '只填數字', kind: 'warn' };
+  if (f.near && Math.abs(n - f.near) > f.near * 0.3) return { say: `照片估約 ${f.near}，再量一次`, kind: 'warn' };
+  const hit = f.ranges?.find((x) => x.below === undefined || n < x.below);
+  return hit?.say ? { say: hit.say, kind: hit.kind ?? 'ok' } : null;
+}
+const stopped = (t) => fieldsOf(t).some((f) => verdict(t, f)?.kind === 'stop');
+
+function changed(t) {
+  if (stopped(t) && ticks.delete(t.id)) { store.set('ticks', [...ticks]); render(); }
+  for (const p of painters) p.el.isConnected ? p.paint() : painters.delete(p);
+  paintCopy();
+}
+function setAnswer(t, label, value) {
+  const mine = { ...answers[t.id], [label]: value };
+  if (value === (t.answers?.[label] ?? '')) delete mine[label];
+  Object.keys(mine).length ? answers[t.id] = mine : delete answers[t.id];
+  store.set('answers', answers);
+  changed(t);
+}
+function paintWith(node, paint) { painters.add({ el: node, paint }); paint(); return node; }
+
+function field(t, f) {
+  const say = el('small', { className: 'say', attrs: { 'aria-live': 'polite' } });
+  const showSay = () => { const v = verdict(t, f); say.textContent = v?.say ?? ''; say.dataset.kind = v?.kind ?? ''; };
+  const label = el('span', { className: 'label' }, f.label, f.hint ? el('small', { textContent: f.hint }) : null);
+  if (f.type === 'choice') {
+    const buttons = f.options.map((o) => el('button', { type: 'button', textContent: o.v, attrs: { role: 'radio' }, onclick: () => setAnswer(t, f.label, answer(t, f.label) === o.v ? '' : o.v) }));
+    return paintWith(el('div', { className: 'field choice' }, label, el('div', { className: 'options', attrs: { role: 'radiogroup', 'aria-label': f.label } }, ...buttons), say), () => {
+      buttons.forEach((b, i) => b.setAttribute('aria-checked', answer(t, f.label) === f.options[i].v));
+      showSay();
+    });
+  }
+  const input = el('input', { type: 'text', value: answer(t, f.label), autocomplete: 'off', attrs: { inputmode: f.type === 'number' ? 'decimal' : 'text', 'aria-label': f.label } });
+  input.oninput = () => setAnswer(t, f.label, input.value.trim());
+  return paintWith(el('label', { className: `field ${f.type}` }, label, el('span', { className: 'box' }, input, f.unit ? el('i', { textContent: f.unit }) : null), say), () => {
+    if (document.activeElement !== input) input.value = answer(t, f.label);
+    showSay();
+  });
+}
+function checkbox(t, label, text) {
+  const b = el('button', { type: 'button', className: 'check', attrs: { role: 'checkbox' } }, el('i'), el('span', { textContent: text }));
+  b.onclick = () => {
+    const now = new Set(checksOf(t).filter((c) => checked(t, c)));
+    now.has(label) ? now.delete(label) : now.add(label);
+    checks[t.id] = [...now];
+    store.set('checks', checks);
+    changed(t);
+  };
+  return paintWith(b, () => b.setAttribute('aria-checked', checked(t, label)));
+}
+// Answers from an earlier task, where a later one needs them.
+function results(id) {
+  const t = project.tasks.find((x) => x.id === id);
+  return el('div', { className: 'results' }, ...fieldsOf(t).filter((f) => answer(t, f.label) || !f.opt).map((f) => {
+    const v = verdict(t, f);
+    return el('p', {}, `${f.label}：`, el('b', { textContent: answer(t, f.label) ? `${answer(t, f.label)} ${f.unit ?? ''}` : '還沒填' }), v ? `　${v.say}` : null);
+  }));
+}
+
+function note(t, shown = []) {
   const out = el('div', { className: 'note' });
-  for (const raw of text.split('\n').filter((l) => l && !shown.some((d) => d.url === l.trim()))) {
+  const lines = (t.note ?? '').split('\n').filter((l) => !shown.some((d) => d.url === l.trim()));
+  const add = (raw, head) => {
+    if (!raw) return;
     const p = el('p');
     if (/^(□|\d+\.\s)/.test(raw)) p.className = 'item';
-    else if (/^[^，。：]{2,14}：$/.test(raw)) p.className = 'head';
+    else if (head || /^[^，。：]{2,14}：$/.test(raw)) p.className = 'head';
     let end = 0;
     const line = raw.replace(/^□\s*/, '・');
     for (const m of line.matchAll(/https?:\/\/[^\s，。；：）」]+/g)) {
@@ -39,6 +123,21 @@ function note(text, shown = []) {
     }
     p.append(line.slice(end));
     out.append(p);
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const part = t.form?.find((s) => s.at === lines[i]);
+    add(lines[i], part && lines[i].endsWith('：'));
+    if (!part) continue;
+    // The lines below the heading, up to the next blank one, are the ones the form is about.
+    while (lines[i + 1] === '') i++;
+    let c = 0;
+    for (; lines[i + 1]; i++) {
+      const raw = lines[i + 1];
+      if (part.checks && raw.startsWith('□')) out.append(checkbox(t, part.checks[c++], raw.replace(/^□\s*/, '')));
+      else if (part.checks || part.keep) add(raw);
+    }
+    for (const id of part.show ?? []) out.append(results(id));
+    if (part.fields) out.append(el('div', { className: 'fields' }, ...part.fields.map((f) => field(t, f))));
   }
   return out;
 }
@@ -50,6 +149,7 @@ const before = (t) => t.after.map((id) => project.tasks.find((x) => x.id === id)
 const waitsFor = (t) => before(t).filter((x) => !done(x));
 const mine = (t) => !t.title.startsWith('Aside：');
 function toggle(t) {
+  if (!ticks.has(t.id) && stopped(t)) return;
   ticks.has(t.id) ? ticks.delete(t.id) : ticks.add(t.id);
   opened.delete(t.id);
   store.set('ticks', [...ticks]);
@@ -101,7 +201,7 @@ function markdown(doc) {
   return out;
 }
 
-function details(t) {
+function details(t, fill = false) {
   const after = project.tasks.filter((x) => x.after.includes(t.id));
   const free = !waitsFor(t).length;
   const state = done(t) ? '做完了' : free ? (mine(t) ? '現在能做' : '等 Aside 做') : '還不能做';
@@ -112,20 +212,27 @@ function details(t) {
   const docs = Object.values(project.docs ?? {}).filter((d) => (t.note ?? '').includes(d.url));
   const body = el('div', { className: 'body' },
     ...pics(t),
-    t.note ? note(t.note, docs) : null,
+    t.note ? note(t, docs) : null,
     ...links('要先做', before(t)),
     ...links('做完之後', after),
     ...docs.flatMap((d) => [el('h3', { textContent: d.title }), markdown(d)]));
+  const finish = !t.done && mine(t) && (free || done(t))
+    ? el('button', { type: 'button', className: 'finish', onclick: () => { toggle(t); sheet.close(); } })
+    : null;
   sheet.replaceChildren(...[
     el('div', { className: 'top' },
       el('div', {}, el('h2', { textContent: t.title }), el('small', { textContent: [t.stage, state].filter(Boolean).join('・') })),
       el('button', { type: 'button', className: 'close', attrs: { 'aria-label': '關閉' }, onclick: () => sheet.close() })),
     body,
-    !t.done && mine(t) && (free || done(t))
-      ? el('button', { type: 'button', className: 'finish', textContent: done(t) ? '取消做完' : '做完了', onclick: () => { toggle(t); sheet.close(); } })
-      : null].filter(Boolean));
+    finish].filter(Boolean));
+  if (finish) paintWith(finish, () => {
+    const left = missing(t);
+    finish.disabled = stopped(t);
+    finish.textContent = done(t) ? '取消做完' : stopped(t) ? '還不能算做完' : left ? `做完了（${left} 項沒填）` : '做完了';
+  });
   if (!sheet.open) { fromSheet = false; sheet.showModal(); }
   body.scrollTop = 0;
+  if (fill) body.querySelector('.field, .check[aria-checked="false"]')?.scrollIntoView({ block: 'center' });
 }
 // The finger that opened the sheet is still down; only a press that starts outside closes it.
 let fromSheet = false;
@@ -164,6 +271,7 @@ function holdable(row, t) {
   row.addEventListener('contextmenu', (e) => { e.preventDefault(); show(); });
   return row;
 }
+addEventListener('pointerdown', () => { held = false; }, true);
 // Letting go after a long press must not also tick or unfold the task.
 app.addEventListener('click', (e) => { if (held) { held = false; e.preventDefault(); e.stopPropagation(); } }, true);
 
@@ -181,9 +289,10 @@ function render() {
     }
     const tick = kind === 'ready' || (kind === 'done' && !t.done)
       ? el('button', { type: 'button', className: 'tick', attrs: { role: 'checkbox', 'aria-checked': kind === 'done', 'aria-label': t.title },
-          onclick: () => toggle(t) }, el('i'))
+          // Ticking a task that still wants numbers or answers opens it instead.
+          onclick: () => !done(t) && (missing(t) || stopped(t)) ? details(t, true) : toggle(t) }, el('i'))
       : null;
-    return el('li', { className: kind }, holdable(el('div', { className: 'row' }, tick, title), t), ...(text && opened.has(t.id) ? [el('div', { className: 'more' }, ...pics(t), note(text))] : []));
+    return el('li', { className: kind }, holdable(el('div', { className: 'row' }, tick, title), t), ...(text && opened.has(t.id) ? [el('div', { className: 'more' }, ...pics(t), note(t))] : []));
   };
   const list = (items, kind) => el('ul', {}, ...items.map((t) => row(t, kind)));
   const open = tasks.filter((t) => !done(t));
@@ -205,13 +314,25 @@ function render() {
   );
   app.querySelector('.bar i').style.width = `${(finished.length / tasks.length) * 100}%`;
 
-  const fresh = tasks.filter((t) => !t.done && ticks.has(t.id));
-  copy.hidden = !fresh.length;
-  copy.textContent = `複製做完的 ${fresh.length} 件`;
+  paintCopy();
+}
+
+function paintCopy() {
+  if (!project) return;
+  const fresh = project.tasks.filter((t) => !t.done && ticks.has(t.id));
+  const filled = project.tasks.filter((t) => !fresh.includes(t) && answers[t.id]);
+  copy.hidden = !fresh.length && !filled.length;
+  copy.textContent = fresh.length ? `複製做完的 ${fresh.length} 件` : '複製填好的結果';
   copy.onclick = async () => {
-    const text = `同步 ${project.title}，做完了：\n${fresh.map((t) => `- ${t.title}`).join('\n')}`;
+    const lines = (t) => [`- ${t.title}`,
+      ...fieldsOf(t).filter((f) => answer(t, f.label)).map((f) => `  ${f.label}：${answer(t, f.label)}${f.unit ? ` ${f.unit}` : ''}`),
+      ...(checksOf(t).some((c) => !checked(t, c)) && fresh.includes(t) ? [`  沒打勾：${checksOf(t).filter((c) => !checked(t, c)).join('；')}`] : [])];
+    const text = [
+      ...(fresh.length ? [`同步 ${project.title}，做完了：`, ...fresh.flatMap(lines)] : [`同步 ${project.title}`]),
+      ...(filled.length ? ['填了但還沒做完：', ...filled.flatMap(lines)] : []),
+    ].join('\n');
     try { await navigator.clipboard.writeText(text); copy.textContent = '已複製'; } catch { prompt('', text); }
-    setTimeout(render, 1500);
+    setTimeout(paintCopy, 1500);
   };
 }
 
@@ -242,8 +363,20 @@ async function load() {
   const live = new Set(project.tasks.filter((t) => !t.done).map((t) => t.id));
   for (const id of ticks) if (!live.has(id)) ticks.delete(id);
   store.set('ticks', [...ticks]);
-  render();
+  for (const t of project.tasks)
+    for (const [k, v] of Object.entries(answers[t.id] ?? {})) if (v === t.answers?.[k]) delete answers[t.id][k];
+  for (const id of Object.keys(answers)) if (!Object.keys(answers[id]).length || !project.tasks.some((t) => t.id === id)) delete answers[id];
+  store.set('answers', answers);
+  // Coming back to the app must not take away the box being typed in.
+  if (!app.contains(document.activeElement) || document.activeElement.tagName !== 'INPUT') render();
 }
+
+// Keep the sheet above the keyboard.
+visualViewport?.addEventListener('resize', () => {
+  const gap = innerHeight - visualViewport.height;
+  sheet.style.bottom = gap > 80 ? `${gap}px` : '';
+  sheet.style.maxHeight = gap > 80 ? `${visualViewport.height - 12}px` : '';
+});
 
 addEventListener('hashchange', load);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });

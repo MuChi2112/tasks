@@ -70,3 +70,30 @@ small { color: var(--dim); font-size: 14px; }
 table { border-collapse: collapse; font-size: 15px; overflow-wrap: normal; }
 th, td { text-align: left; vertical-align: top; padding: 7px 14px 7px 0; border-bottom: 1px solid var(--line); min-width: 72px; }
 th { color: var(--dim); font-weight: 600; }
+
+.fields { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 12px; margin: 4px 0 8px; }
+.field { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 132px; gap: 4px 12px; align-items: center; min-width: 0; }
+.field.text, .field.choice { grid-template-columns: minmax(0, 1fr); }
+.field .label { color: var(--text); }
+.field .label small { display: block; }
+.box { display: flex; align-items: center; min-width: 0; min-height: 46px; background: #1a1424; border: 1px solid #5a4c6b; border-radius: 10px; }
+.box:focus-within { border-color: var(--accent); }
+.box input { flex: 1; width: 0; min-width: 0; font: inherit; font-size: 17px; color: var(--text); background: none; border: 0; outline: 0; padding: 10px 12px; }
+.number .box input { text-align: right; padding-right: 6px; font-variant-numeric: tabular-nums; }
+.box i { font-style: normal; color: var(--dim); padding-right: 12px; font-size: 15px; }
+.options { display: flex; flex-wrap: wrap; gap: 8px; }
+.options button { flex: 1 1 auto; min-width: 64px; min-height: 46px; padding: 9px 12px; border: 1px solid #5a4c6b; border-radius: 10px; background: #1a1424; text-align: center; }
+.options button[aria-checked="true"] { background: #7c52c4; border-color: #9b72e0; color: #fff; font-weight: 600; }
+.say { grid-column: 1 / -1; font-size: 15px; }
+.say:empty { display: none; }
+.say[data-kind="ok"] { color: #7fd6a4; }
+.say[data-kind="warn"] { color: #f0c065; }
+.say[data-kind="stop"] { color: #ff9a9a; font-weight: 600; }
+.check { display: flex; gap: 12px; align-items: flex-start; width: 100%; min-height: 44px; padding: 9px 0; }
+.check i { flex: none; width: 24px; height: 24px; border: 2px solid var(--dim); border-radius: 7px; display: grid; place-items: center; }
+.check[aria-checked="true"] i { background: var(--accent); border-color: var(--accent); }
+.check[aria-checked="true"] i::after { content: ""; width: 5px; height: 10px; border: solid #fff; border-width: 0 2.5px 2.5px 0; transform: translateY(-1px) rotate(45deg); }
+.check[aria-checked="true"] span { color: var(--dim); }
+.results { border-left: 3px solid var(--accent); padding-left: 12px; margin: 8px 0; }
+.results b { color: var(--text); }
+.finish:disabled { background: #43384f; color: var(--dim); }
