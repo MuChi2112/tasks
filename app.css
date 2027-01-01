@@ -97,3 +97,11 @@ th { color: var(--dim); font-weight: 600; }
 .results { border-left: 3px solid var(--accent); padding-left: 12px; margin: 8px 0; }
 .results b { color: var(--text); }
 .finish:disabled { background: #43384f; color: var(--dim); }
+
+nav { display: flex; gap: 8px; overflow-x: auto; margin: 0 -16px 10px; padding: 0 16px; scrollbar-width: none; }
+nav::-webkit-scrollbar { display: none; }
+nav button { flex: none; min-height: 44px; padding: 8px 16px; border: 1px solid var(--line); border-radius: 22px; color: var(--dim); font-size: 16px; white-space: nowrap; }
+nav button[aria-pressed="true"] { background: #7c52c4; border-color: #7c52c4; color: #fff; font-weight: 600; }
+#status { margin: 0 4px 14px; color: var(--dim); font-size: 14px; }
+#status[data-kind="warn"] { color: #ffc46b; }
+.notice { display: block; width: 100%; margin: 0 0 12px; padding: 12px 16px; border: 1px solid #8a6a35; border-radius: 14px; color: #ffc46b; font-size: 15px; }

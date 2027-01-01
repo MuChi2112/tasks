@@ -1,5 +1,7 @@
 // The task list is published encrypted. The key is the part of the address after #, which browsers
-// never send to the server. Ticks stay on this device until the list published by Aside has them too.
+// never send to the server. With sync.json published, the page shows what the home system sent to the
+// `sync` branch (live.json) and sends ticks back through ticks.json; phone-sync.mjs is the other end.
+// Without it, the list published by Aside is shown and ticks stay on this device.
 const app = document.getElementById('app');
 const copy = document.getElementById('copy');
 const sheet = document.getElementById('sheet');
@@ -22,7 +24,139 @@ const keyIn = (text) => /(?:#|^)([\w-]{43})$/.exec(text.trim())?.[1] ?? null;
 
 async function decrypt(box, key) {
   const k = await crypto.subtle.importKey('raw', bytes(key), 'AES-GCM', false, ['decrypt']);
-  return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes(box.iv) }, k, bytes(box.data))));
+  const data = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes(box.iv) }, k, bytes(box.data));
+  return box.v === 2 ? new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('gzip'))).json() : JSON.parse(new TextDecoder().decode(data));
+}
+const base64 = (buffer) => { let out = ''; for (const b of new Uint8Array(buffer)) out += String.fromCharCode(b); return btoa(out); };
+async function encrypt(value, key) {
+  const k = await crypto.subtle.importKey('raw', bytes(key), 'AES-GCM', false, ['encrypt']);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plain = await new Response(new Blob([JSON.stringify(value)]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+  const url = (b) => base64(b).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return JSON.stringify({ v: 2, iv: url(iv), data: url(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, plain)) });
+}
+
+// ---- Live sync with the home system ----
+
+const API = 'https://api.github.com/repos/MuChi2112/tasks/contents/';
+let bundle = null; // tasks.json: the 796 pictures, documents and forms
+let live = null; // live.json: today, tomorrow and every project
+let token = null; // from sync.json, kept in memory only
+let beat = 0;
+let trouble = '';
+let view = store.get('view', 'today');
+let queue = store.get('queue', []); // ticks the home system has not confirmed yet
+let notices = store.get('notices', []); // ticks it refused
+const nodeOf = (id) => id.replace(/^flowtree:/, '');
+const activeKey = () => keyIn(location.hash) ?? store.get('key', null);
+
+async function github(name, { method = 'GET', body, type = 'json' } = {}) {
+  const res = await fetch(API + name + (body ? '' : '?ref=sync'), {
+    method, cache: 'no-store', signal: AbortSignal.timeout(15000), ...(body ? { body: JSON.stringify({ branch: 'sync', ...body }) } : {}),
+    headers: { authorization: `Bearer ${token}`, accept: `application/vnd.github.${type === 'raw' ? 'raw+json' : 'json'}` },
+  });
+  if (res.status === 404 && !body) return null;
+  if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
+  return res.json();
+}
+
+function takeLive(next) {
+  live = next;
+  const acked = new Set(live.acked);
+  const mineNow = new Set(queue.map((e) => e.id));
+  for (const r of live.refused ?? []) if (mineNow.has(r.id) && !notices.some((n) => n.id === r.id)) notices.push(r);
+  queue = queue.filter((e) => !acked.has(e.id));
+  // Ticks made on this phone before it could sync.
+  const all = new Map(live.projects.flatMap((p) => p.tasks).map((t) => [t.id, t]));
+  for (const id of ticks) if (all.has(id) && !all.get(id).done) addEvent({ kind: 'task', node: id, done: true, title: all.get(id).title });
+  ticks.clear();
+  store.set('ticks', []); store.set('queue', queue); store.set('notices', notices);
+}
+function addEvent(e) {
+  queue.push({ id: crypto.randomUUID(), at: Math.max(Date.now(), (queue.at(-1)?.at ?? 0) + 1), ...e });
+  store.set('queue', queue);
+}
+
+let sending = false;
+async function send() {
+  if (sending || !token || !queue.length) return;
+  sending = true;
+  try {
+    for (let i = 0; ; i++) {
+      const old = await github('ticks.json');
+      let events = [];
+      if (old) try { events = (await decrypt(JSON.parse(atob(old.content)), activeKey())).events ?? []; } catch { /* unreadable: start over */ }
+      const have = new Set(events.map((e) => e.id));
+      const fresh = queue.filter((e) => !have.has(e.id));
+      if (!fresh.length) break;
+      const acked = new Set(live?.acked ?? []);
+      const content = btoa(await encrypt({ events: [...events.filter((e) => !acked.has(e.id)), ...fresh] }, activeKey()));
+      try { await github('ticks.json', { method: 'PUT', body: { message: 'Ticks', content, ...(old ? { sha: old.sha } : {}) } }); break; }
+      catch (e) { if (i >= 4 || ![409, 422].includes(e.status)) throw e; }
+    }
+    trouble = '';
+  } catch { trouble = 'send'; }
+  sending = false;
+  paintStatus();
+}
+let soon;
+const sendSoon = () => { clearTimeout(soon); soon = setTimeout(send, 700); };
+
+async function pull() {
+  if (!token) return false;
+  try {
+    const box = await github('live.json', { type: 'raw' });
+    if (box) { takeLive(await decrypt(box, activeKey())); store.set('live', box); }
+    beat = Math.max(live?.at ?? 0, (await github('beat.json', { type: 'raw' }))?.at ?? 0);
+    trouble = '';
+  } catch { trouble = 'load'; }
+  return !!live;
+}
+const typing = () => app.contains(document.activeElement) && document.activeElement.tagName === 'INPUT';
+async function refresh() {
+  if (document.hidden || !token) return;
+  const before = live?.at, waiting = queue.length;
+  await pull();
+  await send();
+  if (live && (live.at !== before || queue.length !== waiting) && !typing() && !sheet.open) render(); else paintStatus();
+}
+setInterval(refresh, 30000);
+addEventListener('online', refresh);
+
+const clock = (at) => new Date(at).toLocaleString('zh-TW', { ...(Date.now() - at > 64800000 ? { month: 'numeric', day: 'numeric' } : {}), hour: '2-digit', minute: '2-digit', hour12: false });
+function paintStatus() {
+  const node = document.getElementById('status');
+  if (!node || !live) return;
+  const old = beat && Date.now() - beat > 2.5 * 3600000;
+  node.dataset.kind = trouble || old ? 'warn' : queue.length ? 'wait' : 'ok';
+  node.textContent = trouble ? `現在連不上，顯示 ${clock(live.at)} 的內容${queue.length ? `，${queue.length} 件等連上再送` : ''}`
+    : old ? `家裡主機從 ${clock(beat)} 起沒有更新`
+    : queue.length ? `${queue.length} 件送出中` : '已同步';
+}
+
+// What the chosen view shows, in the shape the rest of the page uses.
+function shape() {
+  const extra = new Map((bundle?.tasks ?? []).map((t) => [t.id, t]));
+  const full = (t) => { const x = extra.get(t.id); return x ? { ...t, pics: x.pics, form: x.form, answers: x.answers, note: x.form ? x.note : t.note } : t; };
+  const media = { docs: bundle?.docs, pics: bundle?.pics };
+  const picked = live.projects.find((p) => p.id === view);
+  if (picked) { project = { ...picked, ...media, tasks: picked.tasks.map(full) }; return; }
+  const d = live.days[view === 'tomorrow' ? 1 : 0];
+  const tasks = live.projects.flatMap((p) => p.tasks).map(full);
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  project = {
+    title: view === 'tomorrow' ? '明天' : '今天', ...media, tasks,
+    day: d.items.map((i) => {
+      const late = i.late > 0 && !i.repeat && i.section !== 'flowtree' ? `拖了 ${i.late} 天` : null;
+      return { after: [], note: '', ...(i.task ? byId.get(i.task) : {}), id: i.task ?? i.id, node: i.id, day: d.date, title: i.title, done: i.done,
+        stage: [i.project, i.stage, late, i.start].filter(Boolean).join('・') || null, repeat: i.repeat, priority: i.priority, flow: !!i.project, later: view === 'tomorrow' };
+    }),
+  };
+}
+function nav() {
+  const tab = (id, label) => el('button', { type: 'button', textContent: label, attrs: { 'aria-pressed': view === id }, onclick: () => { view = id; store.set('view', id); opened.clear(); render(); scrollTo(0, 0); } });
+  const bar = el('nav', {}, tab('today', '今天'), tab('tomorrow', '明天'), ...live.projects.map((p) => tab(p.id, p.title.split(/[：（]/)[0])));
+  return bar;
 }
 
 // ---- What the user fills in: numbers, choices, text and checklists (forms.json in the skill) ----
@@ -144,12 +278,24 @@ function note(t, shown = []) {
 
 const pics = (t) => (t.pics ?? []).filter((n) => project.pics?.[n]).map((n) => el('img', { className: 'pic', src: project.pics[n], alt: '' }));
 
-const done = (t) => t.done || ticks.has(t.id);
+const done = (t) => {
+  if (!live) return t.done || ticks.has(t.id);
+  const last = queue.findLast((e) => nodeOf(e.node) === nodeOf(t.id));
+  return last ? last.done : t.done;
+};
+const canUndo = (t) => live || !t.done;
 const before = (t) => t.after.map((id) => project.tasks.find((x) => x.id === id)).filter(Boolean);
 const waitsFor = (t) => before(t).filter((x) => !done(x));
 const mine = (t) => !t.title.startsWith('Aside：');
 function toggle(t) {
-  if (!ticks.has(t.id) && stopped(t)) return;
+  if (!live && !ticks.has(t.id) && stopped(t)) return;
+  if (live) {
+    if (!done(t) && stopped(t)) return;
+    addEvent({ kind: t.day ? 'day' : 'task', node: t.node ?? t.id, ...(t.day ? { date: t.day } : {}), done: !done(t), title: t.title });
+    opened.delete(t.id);
+    sendSoon();
+    return render();
+  }
   ticks.has(t.id) ? ticks.delete(t.id) : ticks.add(t.id);
   opened.delete(t.id);
   store.set('ticks', [...ticks]);
@@ -216,7 +362,7 @@ function details(t, fill = false) {
     ...links('要先做', before(t)),
     ...links('做完之後', after),
     ...docs.flatMap((d) => [el('h3', { textContent: d.title }), markdown(d)]));
-  const finish = !t.done && mine(t) && (free || done(t))
+  const finish = canUndo(t) && !t.later && mine(t) && (free || done(t))
     ? el('button', { type: 'button', className: 'finish', onclick: () => { toggle(t); sheet.close(); } })
     : null;
   sheet.replaceChildren(...[
@@ -276,8 +422,10 @@ addEventListener('pointerdown', () => { held = false; }, true);
 app.addEventListener('click', (e) => { if (held) { held = false; e.preventDefault(); e.stopPropagation(); } }, true);
 
 function render() {
+  if (live) shape();
   if (!project) return;
-  const { tasks } = project;
+  const tasks = project.day ?? project.tasks;
+  const at = app.querySelector('nav')?.scrollLeft ?? 0;
   const row = (t, kind) => {
     const text = t.note ?? '';
     const waiting = kind === 'wait' ? waitsFor(t).map((x) => x.title) : [];
@@ -287,7 +435,7 @@ function render() {
       title.setAttribute('aria-expanded', opened.has(t.id));
       title.onclick = () => { opened.has(t.id) ? opened.delete(t.id) : opened.add(t.id); render(); };
     }
-    const tick = kind === 'ready' || (kind === 'done' && !t.done)
+    const tick = !t.later && (kind === 'ready' || (kind === 'done' && canUndo(t) && mine(t)))
       ? el('button', { type: 'button', className: 'tick', attrs: { role: 'checkbox', 'aria-checked': kind === 'done', 'aria-label': t.title },
           // Ticking a task that still wants numbers or answers opens it instead.
           onclick: () => !done(t) && (missing(t) || stopped(t)) ? details(t, true) : toggle(t) }, el('i'))
@@ -295,24 +443,33 @@ function render() {
     return el('li', { className: kind }, holdable(el('div', { className: 'row' }, tick, title), t), ...(text && opened.has(t.id) ? [el('div', { className: 'more' }, ...pics(t), note(t))] : []));
   };
   const list = (items, kind) => el('ul', {}, ...items.map((t) => row(t, kind)));
+  const top = live ? [nav(), el('p', { id: 'status', attrs: { role: 'status' } }),
+    ...notices.map((n) => el('button', { type: 'button', className: 'notice', textContent: `沒寫進去：${n.title}（${n.why}）`, onclick: () => { notices = notices.filter((x) => x !== n); store.set('notices', notices); render(); } }))] : [];
   const open = tasks.filter((t) => !done(t));
-  const free = open.filter((t) => !waitsFor(t).length);
+  const free = project.day ? open : open.filter((t) => !waitsFor(t).length);
   const ready = free.filter(mine);
   const aside = free.filter((t) => !mine(t));
-  const later = open.filter((t) => waitsFor(t).length);
+  const later = project.day ? [] : open.filter((t) => waitsFor(t).length);
   const finished = tasks.filter(done);
   const wasOpen = app.querySelector('details')?.open;
 
-  app.replaceChildren(
+  app.replaceChildren(...top,
     el('header', {}, el('h1', { textContent: project.title }), el('span', { className: 'count', textContent: `${finished.length}/${tasks.length}` })),
     el('div', { className: 'bar' }, el('i')),
-    ...(ready.length ? [el('h2', { textContent: '現在能做' }), list(ready, 'ready')] : []),
+    ...(project.day ? [['優先處理', ready.filter((t) => t.priority)],
+      [view === 'tomorrow' ? '明天要做' : '今天一定要做', ready.filter((t) => !t.priority && !t.repeat && !t.flow)],
+      ['每天的事', ready.filter((t) => !t.priority && t.repeat)],
+      ['各專案現在能做的', ready.filter((t) => !t.priority && t.flow)]].flatMap(([name, items]) => items.length ? [el('h2', { textContent: name }), list(items, 'ready')] : [])
+      : ready.length ? [el('h2', { textContent: '現在能做' }), list(ready, 'ready')] : []),
     ...(aside.length ? [el('h2', { textContent: '等 Aside 做' }), list(aside, 'wait')] : []),
     ...[...new Set(later.map((t) => t.stage))].flatMap((stage) => [
       el('h2', { textContent: stage ?? '之後' }), list(later.filter((t) => t.stage === stage), 'wait')]),
     ...(finished.length ? [el('details', { open: !!wasOpen }, el('summary', { textContent: `做完了 ${finished.length}` }), list(finished, 'done'))] : []),
   );
-  app.querySelector('.bar i').style.width = `${(finished.length / tasks.length) * 100}%`;
+  app.querySelector('.bar i').style.width = `${tasks.length ? (finished.length / tasks.length) * 100 : 0}%`;
+  const bar = app.querySelector('nav');
+  if (bar) bar.scrollLeft = at;
+  paintStatus();
 
   paintCopy();
 }
@@ -345,6 +502,22 @@ function askKey(message) {
   app.replaceChildren(el('div', { className: 'key' }, message ? el('p', { className: 'msg', textContent: message }) : null, input));
 }
 
+// True when the home system's list is on screen: fresh, or the last one seen when offline.
+async function goLive(key) {
+  try {
+    const res = await fetch('sync.json', { cache: 'no-cache' });
+    if (res.ok) token = (await decrypt(await res.json(), key)).token;
+  } catch { trouble = 'load'; }
+  if (!token && !store.get('live', null)) return false;
+  if (!live) try { takeLive(await decrypt(store.get('live', null), key)); } catch { /* nothing kept yet */ }
+  if (live && !typing()) render();
+  if (!token) { trouble = 'load'; paintStatus(); return !!live; }
+  if (!(await pull())) return false;
+  if (!typing()) render();
+  send();
+  return true;
+}
+
 async function load() {
   const key = keyIn(location.hash) ?? store.get('key', null);
   if (!key) return askKey();
@@ -354,11 +527,12 @@ async function load() {
     if (!res.ok) throw new Error(res.status);
     box = await res.json();
   } catch {
-    if (!project) app.replaceChildren(el('p', { className: 'msg', textContent: '現在連不上，等一下再開。' }));
+    if (!project && !(await goLive(key))) app.replaceChildren(el('p', { className: 'msg', textContent: '現在連不上，等一下再開。' }));
     return;
   }
-  try { project = await decrypt(box, key); } catch { return askKey('這條連結打不開清單。'); }
+  try { project = bundle = await decrypt(box, key); } catch { return askKey('這條連結打不開清單。'); }
   store.set('key', key);
+  if (await goLive(key)) return;
   // Ticks the published list already has, or whose task is gone, are no longer needed here.
   const live = new Set(project.tasks.filter((t) => !t.done).map((t) => t.id));
   for (const id of ticks) if (!live.has(id)) ticks.delete(id);
